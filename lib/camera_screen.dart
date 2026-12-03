@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -105,6 +106,19 @@ class _CameraViewState extends State<CameraView> {
                 },
                 icon: const Icon(Icons.aspect_ratio),
               ),
+              PopupMenuButton<double>(
+                initialValue: state.angleStepDeg,
+                tooltip: 'Rotation Step (Degrees)',
+                onSelected: cubit.updateAngleStep,
+                icon: const Icon(Icons.rotate_right),
+                itemBuilder: (context) => [10.0, 15.0, 30.0, 45.0].map((step) {
+                  final count = (360 / step).floor();
+                  return PopupMenuItem<double>(
+                    value: step,
+                    child: Text('Step: ${step.toInt()}° ($count templates)'),
+                  );
+                }).toList(),
+              ),
               IconButton(
                 icon: Icon(
                   Icons.tune,
@@ -132,7 +146,58 @@ class _CameraViewState extends State<CameraView> {
                           width: state.overlayImage!.width.toDouble(),
                           height: state.overlayImage!.height.toDouble(),
                           child: CustomPaint(
-                            painter: OverlayPainter(state.overlayImage!),
+                            painter: OverlayPainter(
+                              image: state.overlayImage!,
+                              detectedAngle: state.detectedAngle,
+                              detectedCenter: state.detectedCenter,
+                            ),
+                          ),
+                        ),
+                      ),
+                    // Live Angle & Score HUD
+                    if (state.isSegmenting)
+                      Positioned(
+                        top: 16,
+                        left: 16,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.65),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: state.detectedAngle != null
+                                  ? Colors.greenAccent
+                                  : Colors.white24,
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                state.detectedAngle != null
+                                    ? '${state.detectedAngle!.toStringAsFixed(1)}°'
+                                    : 'No match',
+                                style: TextStyle(
+                                  color: state.detectedAngle != null
+                                      ? Colors.greenAccent
+                                      : Colors.white70,
+                                  fontSize: 22,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              if (state.detectedScore != null)
+                                Text(
+                                  'Score: ${state.detectedScore!.toStringAsFixed(2)}',
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                       ),
@@ -144,7 +209,7 @@ class _CameraViewState extends State<CameraView> {
                         child: Container(
                           padding: const EdgeInsets.symmetric(horizontal: 16),
                           decoration: BoxDecoration(
-                            color: Colors.black.withOpacity(0.5),
+                            color: Colors.black.withValues(alpha: 0.5),
                             borderRadius: BorderRadius.circular(20),
                           ),
                           child: Row(
@@ -153,7 +218,7 @@ class _CameraViewState extends State<CameraView> {
                               Expanded(
                                 child: Slider(
                                   value: state.similarityThreshold,
-                                  min: 0.5,
+                                  min: 0.3,
                                   max: 0.9,
                                   divisions: 8,
                                   label: state.similarityThreshold
@@ -224,7 +289,14 @@ class _CameraViewState extends State<CameraView> {
 
 class OverlayPainter extends CustomPainter {
   final ui.Image image;
-  OverlayPainter(this.image);
+  final double? detectedAngle;
+  final ui.Offset? detectedCenter;
+
+  OverlayPainter({
+    required this.image,
+    this.detectedAngle,
+    this.detectedCenter,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -234,8 +306,54 @@ class OverlayPainter extends CustomPainter {
       image: image,
       fit: BoxFit.fill,
     );
+
+    if (detectedAngle == null || detectedCenter == null) return;
+
+    final center = Offset(
+      detectedCenter!.dx * size.width,
+      detectedCenter!.dy * size.height,
+    );
+
+    // 0° points straight up; positive angles rotate clockwise
+    final double rad = (detectedAngle! - 90.0) * math.pi / 180.0;
+    final double arrowLen = size.width * 0.22;
+    final double headLen = arrowLen * 0.35;
+    final tip = Offset(
+      center.dx + arrowLen * math.cos(rad),
+      center.dy + arrowLen * math.sin(rad),
+    );
+
+    final linePaint = Paint()
+      ..color = Colors.amberAccent
+      ..strokeWidth = size.width * 0.02
+      ..strokeCap = StrokeCap.round
+      ..style = PaintingStyle.stroke;
+
+    final dotPaint = Paint()
+      ..color = Colors.redAccent
+      ..style = PaintingStyle.fill;
+
+    // Center marker and shaft
+    canvas.drawCircle(center, size.width * 0.03, dotPaint);
+    canvas.drawLine(center, tip, linePaint);
+
+    // Arrowhead wings
+    const double wingAngle = 2.5; // ~143° back from tip direction
+    final leftWing = Offset(
+      tip.dx + headLen * math.cos(rad + wingAngle),
+      tip.dy + headLen * math.sin(rad + wingAngle),
+    );
+    final rightWing = Offset(
+      tip.dx + headLen * math.cos(rad - wingAngle),
+      tip.dy + headLen * math.sin(rad - wingAngle),
+    );
+    canvas.drawLine(tip, leftWing, linePaint);
+    canvas.drawLine(tip, rightWing, linePaint);
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
+  bool shouldRepaint(covariant OverlayPainter oldDelegate) =>
+      oldDelegate.image != image ||
+      oldDelegate.detectedAngle != detectedAngle ||
+      oldDelegate.detectedCenter != detectedCenter;
 }

@@ -50,8 +50,10 @@ class SegmentationCubit extends Cubit<SegmentationState> {
   }
 
   Future<void> setReferencePrototype() async {
-    if (!_isModelReady || state.status == SegmentationStatus.creatingPrototype)
+    if (!_isModelReady ||
+        state.status == SegmentationStatus.creatingPrototype) {
       return;
+    }
     emit(state.copyWith(status: SegmentationStatus.creatingPrototype));
 
     try {
@@ -80,6 +82,35 @@ class SegmentationCubit extends Cubit<SegmentationState> {
           ),
         );
         return;
+      }
+
+      final numAngles = await _isolate.compute(createSpatialTemplateBank, {
+        'bytes': fileBytes,
+        'kernelPatches': state.kernelPatches,
+        'angleStepDeg': state.angleStepDeg,
+      });
+
+      if (numAngles > 0) {
+        emit(
+          state.copyWith(
+            status: SegmentationStatus.prototypeReady,
+            templateCount: numAngles,
+          ),
+        );
+      } else {
+        emit(
+          state.copyWith(
+            status: SegmentationStatus.error,
+            errorMessage:
+                'Could not create template bank from the selected image.',
+          ),
+        );
+        emit(
+          state.copyWith(
+            status: SegmentationStatus.modelReady,
+            errorMessage: null,
+          ),
+        );
       }
 
       final prototype = await _isolate.compute(createPrototype, {
@@ -127,50 +158,101 @@ class SegmentationCubit extends Cubit<SegmentationState> {
   void processCameraImage(CameraImage cameraImage) {
     if (!state.isSegmenting ||
         _isProcessing ||
-        state.objectPrototype == null ||
+        state.templateCount == 0 ||
         !_isModelReady) {
       return;
     }
     _isProcessing = true;
 
     _isolate
-        .compute(runSegmentation, {
-          'prototype': state.objectPrototype!,
+        .compute(runSpatialTemplateMatching, {
           'planes': cameraImage.planes.map((p) => p.bytes).toList(),
           'width': cameraImage.width,
           'height': cameraImage.height,
           'format': cameraImage.format.group,
-          'threshold': state.similarityThreshold,
           'inputSize': state.selectedInputSize,
-          'showLargestOnly': state.showLargestAreaOnly,
         })
         .then((result) {
           if (state.isSegmenting && result.isNotEmpty) {
+            final w = result['width'] as int;
+            final h = result['height'] as int;
+            final bestScore = result['bestScore'] as double;
+            final isMatch = bestScore >= state.similarityThreshold;
+
             _updateOverlay(
               result['scores'] as List<double>,
-              result['width'] as int,
-              result['height'] as int,
+              w,
+              h,
+              detectedAngle: isMatch ? result['angle'] as double : null,
+              detectedScore: bestScore,
+              detectedCenter: isMatch && w > 0 && h > 0
+                  ? ui.Offset(
+                      ((result['bestX'] as int) + 0.5) / w,
+                      ((result['bestY'] as int) + 0.5) / h,
+                    )
+                  : null,
             );
           }
           _isProcessing = false;
         });
   }
 
-  void _updateOverlay(List<double> scores, int width, int height) {
+  void updateAngleStep(double newStep) {
+    if (newStep != state.angleStepDeg) {
+      emit(
+        state.copyWith(
+          angleStepDeg: newStep,
+          isSegmenting: false,
+          status: SegmentationStatus.modelReady,
+          templateCount: 0,
+          clearOverlay: true,
+          clearDetection: true,
+        ),
+      );
+    }
+  }
+
+  void _updateOverlay(
+    List<double> scores,
+    int width,
+    int height, {
+    double? detectedAngle,
+    double? detectedScore,
+    ui.Offset? detectedCenter,
+  }) {
     final pixels = Uint8List(width * height * 4);
+    final double thresh = state.similarityThreshold;
+
     for (int i = 0; i < scores.length; i++) {
-      if (scores[i] > state.similarityThreshold) {
+      if (scores[i] >= thresh) {
+        // Scale alpha by how far above threshold the response is (soft heatmap)
+        final double norm = ((scores[i] - thresh) / (1.0 - thresh)).clamp(
+          0.0,
+          1.0,
+        );
         pixels[i * 4 + 0] = 30; // R
         pixels[i * 4 + 1] = 255; // G
         pixels[i * 4 + 2] = 150; // B
-        pixels[i * 4 + 3] = 170; // A
+        pixels[i * 4 + 3] = (80 + (140 * norm)).toInt(); // A (80..220)
       }
     }
 
     ui.decodeImageFromPixels(pixels, width, height, ui.PixelFormat.rgba8888, (
       img,
     ) {
-      emit(state.copyWith(overlayImage: img));
+      if (isClosed || !state.isSegmenting) {
+        img.dispose();
+        return;
+      }
+      emit(
+        state.copyWith(
+          overlayImage: img,
+          detectedAngle: detectedAngle,
+          detectedScore: detectedScore,
+          detectedCenter: detectedCenter,
+          clearDetection: detectedAngle == null,
+        ),
+      );
     });
   }
 
@@ -181,6 +263,7 @@ class SegmentationCubit extends Cubit<SegmentationState> {
       state.copyWith(
         isSegmenting: newIsSegmenting,
         clearOverlay: !newIsSegmenting,
+        clearDetection: true,
       ),
     );
   }
@@ -192,8 +275,10 @@ class SegmentationCubit extends Cubit<SegmentationState> {
           selectedInputSize: newSize,
           isSegmenting: false,
           status: SegmentationStatus.modelReady,
+          templateCount: 0,
           clearPrototype: true,
           clearOverlay: true,
+          clearDetection: true,
         ),
       );
     }

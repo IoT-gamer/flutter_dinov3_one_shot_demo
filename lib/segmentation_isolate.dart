@@ -59,6 +59,48 @@ typedef RunSegmentationDart =
 typedef FreePointerC = Void Function(Pointer<Void> ptr);
 typedef FreePointerDart = void Function(Pointer<Void> ptr);
 
+typedef CreateTemplateBankC =
+    Int32 Function(
+      Pointer<Uint8> rgbaData,
+      Int32 length,
+      Int32 kernelPatches,
+      Float angleStepDeg,
+    );
+typedef CreateTemplateBankDart =
+    int Function(
+      Pointer<Uint8> rgbaData,
+      int length,
+      int kernelPatches,
+      double angleStepDeg,
+    );
+
+typedef RunTemplateMatchingC =
+    Pointer<Float> Function(
+      Pointer<Uint8> yuvData,
+      Int32 width,
+      Int32 height,
+      Int32 inputSize,
+      Pointer<Int32> outW,
+      Pointer<Int32> outH,
+      Pointer<Float> outBestAngle,
+      Pointer<Float> outBestScore,
+      Pointer<Int32> outBestX,
+      Pointer<Int32> outBestY,
+    );
+typedef RunTemplateMatchingDart =
+    Pointer<Float> Function(
+      Pointer<Uint8> yuvData,
+      int width,
+      int height,
+      int inputSize,
+      Pointer<Int32> outW,
+      Pointer<Int32> outH,
+      Pointer<Float> outBestAngle,
+      Pointer<Float> outBestScore,
+      Pointer<Int32> outBestX,
+      Pointer<Int32> outBestY,
+    );
+
 // --- Native Library Setup ---
 
 final DynamicLibrary nativeLib = Platform.isAndroid
@@ -73,6 +115,15 @@ final runSegmentationNative = nativeLib
     .lookupFunction<RunSegmentationC, RunSegmentationDart>('run_segmentation');
 final freePointerNative = nativeLib
     .lookupFunction<FreePointerC, FreePointerDart>('free_pointer');
+
+final createTemplateBankNative = nativeLib
+    .lookupFunction<CreateTemplateBankC, CreateTemplateBankDart>(
+      'create_spatial_template_bank',
+    );
+final runTemplateMatchingNative = nativeLib
+    .lookupFunction<RunTemplateMatchingC, RunTemplateMatchingDart>(
+      'run_spatial_template_matching',
+    );
 
 // --- Isolate Functions ---
 
@@ -134,7 +185,7 @@ Future<Map<String, dynamic>> runSegmentation(Map<String, dynamic> args) async {
   final ImageFormatGroup format = args['format'] ?? ImageFormatGroup.yuv420;
   final int width = args['width'];
   final int height = args['height'];
-  final double similarityThreshold = args['threshold'] ?? 0.7;
+  final double similarityThreshold = args['threshold'] ?? 0.5;
   final int inputSize = args['inputSize'];
   final bool showLargestOnly = args['showLargestOnly'] ?? false;
 
@@ -213,4 +264,105 @@ Future<Map<String, dynamic>> runSegmentation(Map<String, dynamic> args) async {
   malloc.free(outH);
 
   return {'scores': finalScores, 'width': wPatches, 'height': hPatches};
+}
+
+Future<int> createSpatialTemplateBank(Map<String, dynamic> args) async {
+  final Uint8List rgbaBytes = args['bytes'];
+  final int kernelPatches = args['kernelPatches'] ?? 6;
+  final double angleStepDeg = (args['angleStepDeg'] as num).toDouble();
+
+  final Pointer<Uint8> rgbaPtr = malloc.allocate<Uint8>(rgbaBytes.length);
+  rgbaPtr.asTypedList(rgbaBytes.length).setAll(0, rgbaBytes);
+
+  final int numAngles = createTemplateBankNative(
+    rgbaPtr,
+    rgbaBytes.length,
+    kernelPatches,
+    angleStepDeg,
+  );
+
+  malloc.free(rgbaPtr);
+  return numAngles;
+}
+
+Future<Map<String, dynamic>> runSpatialTemplateMatching(
+  Map<String, dynamic> args,
+) async {
+  final List<Uint8List> planes = args['planes'];
+  final ImageFormatGroup format = args['format'] ?? ImageFormatGroup.yuv420;
+  final int width = args['width'];
+  final int height = args['height'];
+  final int inputSize = args['inputSize'];
+
+  if (format != ImageFormatGroup.yuv420) return {};
+
+  final int yuvSize = width * height * 3 ~/ 2;
+  final Pointer<Uint8> yuvPtr = malloc.allocate<Uint8>(yuvSize);
+  final yuvList = yuvPtr.asTypedList(yuvSize);
+
+  final int ySize = width * height;
+  final int uvSize = ySize ~/ 4;
+  yuvList.setRange(0, ySize, planes[0]);
+  final uPlane = planes[1];
+  yuvList.setRange(
+    ySize,
+    ySize + uvSize,
+    uPlane.length >= uvSize ? uPlane.sublist(0, uvSize) : uPlane,
+  );
+  final vPlane = planes[2];
+  yuvList.setRange(
+    ySize + uvSize,
+    yuvSize,
+    vPlane.length >= uvSize ? vPlane.sublist(0, uvSize) : vPlane,
+  );
+
+  final outW = malloc.allocate<Int32>(sizeOf<Int32>());
+  final outH = malloc.allocate<Int32>(sizeOf<Int32>());
+  final outAngle = malloc.allocate<Float>(sizeOf<Float>());
+  final outScore = malloc.allocate<Float>(sizeOf<Float>());
+  final outBestX = malloc.allocate<Int32>(sizeOf<Int32>());
+  final outBestY = malloc.allocate<Int32>(sizeOf<Int32>());
+
+  final Pointer<Float> scoresPtr = runTemplateMatchingNative(
+    yuvPtr,
+    width,
+    height,
+    inputSize,
+    outW,
+    outH,
+    outAngle,
+    outScore,
+    outBestX,
+    outBestY,
+  );
+
+  final int wPatches = outW.value;
+  final int hPatches = outH.value;
+  final int numPatches = wPatches * hPatches;
+
+  List<double> scores = [];
+  if (numPatches > 0 && scoresPtr != nullptr) {
+    scores = scoresPtr.asTypedList(numPatches).toList();
+    freePointerNative(scoresPtr.cast<Void>());
+  }
+
+  final result = {
+    'scores': scores,
+    'width': wPatches,
+    'height': hPatches,
+    'angle': outAngle.value,
+    'bestScore': outScore.value,
+    'bestX': outBestX.value,
+    'bestY': outBestY.value,
+  };
+
+  malloc.free(yuvPtr);
+  malloc.free(outW);
+  malloc.free(outH);
+  malloc.free(outAngle);
+  malloc.free(outScore);
+  malloc.free(outBestX);
+  malloc.free(outBestY);
+
+  return result;
 }
